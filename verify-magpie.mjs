@@ -1,22 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from './index.js';
 
 const originalFetch = globalThis.fetch;
 const originalNow = Date.now;
-const environment = Object.fromEntries(['DSH_HOME', 'MAGPIE_ADDR', 'OPENCODE_API_KEY', 'DEEPSEEK_API_KEY', 'MAGPIE_GATEWAY_KEY']
+const environment = Object.fromEntries(['DSH_HOME', 'DSH_PROFILE', 'DSH_PROFILE_DIR', 'MAGPIE_ADDR', 'OPENCODE_API_KEY', 'DEEPSEEK_API_KEY', 'MAGPIE_GATEWAY_KEY']
   .map(name => [name, process.env[name]]));
 const temporaryHome = await mkdtemp(join(tmpdir(), 'dsh-budget-magpie-test-'));
+const temporaryProfile = join(temporaryHome, 'profile');
+await mkdir(temporaryProfile, { recursive: true });
 let handler;
 const keys = new Map();
+let configEditorRows = [];
 let codexToken = 'native-codex-one';
 apply({
   connection: { fetch: { register(route) { handler = route.fetch; } } },
   get(name) {
     if (name === 'credentials') return { resolve: async ref => keys.has(ref) ? { value: keys.get(ref) } : undefined };
     if (name === 'codexAuth') return { credential: async () => ({ accessToken: codexToken, accountId: 'native-account' }) };
+    if (name === 'configEditor') return { configuration: () => configEditorRows };
   },
 });
 async function rpc(payload) {
@@ -92,6 +96,8 @@ async function fresh(patch = {}) {
 try {
   process.env.DSH_HOME = temporaryHome;
   for (const name of Object.keys(environment)) if (name !== 'DSH_HOME') delete process.env[name];
+  process.env.DSH_PROFILE = 'test';
+  process.env.DSH_PROFILE_DIR = temporaryProfile;
   expectedUrl = 'http://127.0.0.1:3425/v1/magpie/quotas';
   await configure({});
   const summary = await rpc({ provider: '__summary__', model: '' });
@@ -225,7 +231,53 @@ try {
     payload.data[3].balance = text;
     assert.equal((await query('magpie', 'deepseek/deepseek-v4-pro')).deepseek.error.code, 'invalid-response');
   }
-  console.log('Magpie checks passed: routing, summary, accounts, authentication, cache, native fallback, errors, balances');
+
+  // A remote Magpie is named by DSH's own provider config, not localhost.
+  configEditorRows = [{ entry: { options: { config: { providers: {
+    'magpie-responses': { baseURL: 'http://127.0.0.1:3499/v1' },
+    'magpie': { baseURL: 'http://127.0.0.1:3499/v1' },
+  } } } } }];
+  await configure({ magpieBaseUrl: '', budgetSource: 'auto' });
+  expectedUrl = 'http://127.0.0.1:3499/v1/magpie/quotas';
+  payload = fixture();
+  gatewayStatus = 200;
+  failure = null;
+  const remoteCodex = await query('magpie-responses', 'codex/gpt-6.2-sol');
+  assert.equal(remoteCodex.codex.fiveHour.remainingPercent, 75);
+  assert.equal(remoteCodex.codex.weekly.remainingPercent, 88);
+  const remoteGo = await query('magpie', 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(remoteGo.opencodeGo.fiveHour.remainingPercent, 69);
+
+  // Without the live Config service, a profile patch is enough.
+  configEditorRows = [];
+  await writeFile(join(temporaryProfile, 'cordis.patch.yml'), [
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      magpie:',
+    '        baseURL: http://127.0.0.1:3501/v1',
+    '      magpie-responses:',
+    '        baseURL: http://127.0.0.1:3501/v1',
+  ].join('\n'));
+  const discoveredAt = Date.now();
+  Date.now = () => discoveredAt + 31_000;
+  expectedUrl = 'http://127.0.0.1:3501/v1/magpie/quotas';
+  const yamlCodex = await query('magpie-responses', 'codex/gpt-6.2-sol');
+  assert.equal(yamlCodex.codex.fiveHour.remainingPercent, 75);
+  Date.now = originalNow;
+
+  // A remote Magpie may omit its DeepSeek balance card; use DSH's wallet.
+  configEditorRows = [];
+  await configure({ magpieBaseUrl: 'http://127.0.0.1:3502', budgetSource: 'magpie' });
+  expectedUrl = 'http://127.0.0.1:3502/v1/magpie/quotas';
+  payload = { data: [] };
+  keys.set('DEEPSEEK_API_KEY', 'native-deepseek-three');
+  const fallbackBalance = await query('magpie', 'deepseek/deepseek-v4-pro');
+  assert.equal(fallbackBalance.deepseek.source, 'native');
+  assert.equal(fallbackBalance.deepseek.fallback, 'magpie-missing');
+  assert.equal(fallbackBalance.deepseek.balance.totalBalance, '20');
+
+  console.log('Magpie checks passed: routing, summary, accounts, authentication, cache, native fallback, errors, balances, remote discovery');
 } finally {
   globalThis.fetch = originalFetch;
   Date.now = originalNow;

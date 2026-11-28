@@ -145,57 +145,193 @@ async function credentialValue(ctx, ref) {
   return process.env[ref]?.trim() || '';
 }
 
-async function magpieUsageUrl(cfg) {
-  let base = cfg.magpieBaseUrl;
-  if (!base && process.env.MAGPIE_ADDR) {
-    const address = process.env.MAGPIE_ADDR.trim();
-    base = /^https?:\/\//.test(address) ? address : `http://${address}`;
+let magpieSourceCache = null;
+
+function normalizeMagpieBase(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) return null;
+  const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
+  try {
+    const url = new URL(address);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    url.search = '';
+    url.hash = '';
+    return url.href.replace(/\/+$/, '');
+  } catch {
+    return null;
   }
-  if (!base) {
-    let port = 3425;
-    try {
-      const file = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'settings.json');
-      const settings = JSON.parse(await readFile(file, 'utf8'));
-      if (Number.isInteger(settings.port) && settings.port > 0 && settings.port <= 65535) port = settings.port;
-    } catch { /* The default gateway address also works without a local installation. */ }
-    base = `http://127.0.0.1:${port}`;
-  }
+}
+
+function magpieQuotaUrl(base) {
   const url = new URL(base);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw Object.assign(new Error('Invalid gateway URL'), { code: 'invalid-response' });
-  }
-  url.pathname = `${url.pathname.replace(/\/+$/, '').replace(/\/v1$/, '')}/v1/magpie/quotas`;
+  const path = url.pathname.replace(/\/+$/, '');
+  url.pathname = /\/v1\/magpie\/quotas$/.test(path) ? path : `${path.replace(/\/v1$/, '')}/v1/magpie/quotas`;
   url.search = '';
   url.hash = '';
   return url.href;
 }
 
-async function readMagpie(ctx, cfg, signal) {
+function collectMagpieProviders(config, sources) {
+  const providers = config?.providers;
+  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return;
+  for (const [id, provider] of Object.entries(providers)) {
+    if (!isMagpieProvider(id) || sources.has(id)) continue;
+    const base = normalizeMagpieBase(provider?.baseURL);
+    if (base) sources.set(id, base);
+  }
+}
+
+// A profile patch is the last-resort discovery path when the live Config
+// service is unavailable. It only needs the provider blocks, not full YAML.
+function parseMagpieProvidersYaml(text, sources) {
+  let providersIndent = null;
+  let childIndent = null;
+  let current = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    if (!raw.trim() || /^\s*#/.test(raw)) continue;
+    const match = raw.match(/^(\s*)([A-Za-z0-9_.-]+):(?:\s*(.*))?$/);
+    if (!match) continue;
+    const indent = match[1].length;
+    const key = match[2];
+    const value = (match[3] || '').trim();
+    if (providersIndent === null) {
+      if (key === 'providers' && !value) {
+        providersIndent = indent;
+        childIndent = null;
+        current = null;
+      }
+      continue;
+    }
+    if (indent <= providersIndent) {
+      providersIndent = null;
+      childIndent = null;
+      current = null;
+      if (key === 'providers' && !value) providersIndent = indent;
+      continue;
+    }
+    if (childIndent === null) childIndent = indent;
+    if (indent === childIndent) {
+      current = isMagpieProvider(key) ? key : null;
+      continue;
+    }
+    if (!current || key !== 'baseURL') continue;
+    const base = normalizeMagpieBase(value.replace(/^['"]|['"]$/g, ''));
+    if (base && !sources.has(current)) sources.set(current, base);
+  }
+}
+
+async function readMagpieConfigFiles(sources) {
+  const paths = [];
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh');
+  const profileDir = process.env.DSH_PROFILE_DIR;
+  const profile = process.env.DSH_PROFILE;
+  if (profileDir) {
+    paths.push(join(profileDir, 'cordis.patch.yml'), join(profileDir, 'cordis.yml'));
+  }
+  if (profile) {
+    paths.push(
+      join(home, 'profiles', profile, 'cordis.patch.yml'),
+      join(home, 'profiles', profile, 'cordis.yml'),
+    );
+  }
+  paths.push(join(home, 'cordis.patch.yml'));
+  for (const path of [...new Set(paths)]) {
+    try {
+      parseMagpieProvidersYaml(await readFile(path, 'utf8'), sources);
+    } catch {
+      // Missing or unreadable profile files are normal on a fresh install.
+    }
+  }
+}
+
+// DSH keeps the configured Magpie routes (including a remote gateway's
+// baseURL) in the live Config service. Downloading the plugin therefore
+// works without asking the user to duplicate that address in its settings.
+async function magpieProviderSources(ctx) {
+  if (magpieSourceCache && magpieSourceCache.expiresAt > Date.now()) return magpieSourceCache.sources;
+  const sources = new Map();
   try {
-    const url = await magpieUsageUrl(cfg);
+    const rows = ctx.get?.('configEditor')?.configuration?.() || [];
+    for (const row of rows) {
+      for (const config of [row?.entry?.options?.config, row?.inherited, row?.override]) {
+        collectMagpieProviders(config, sources);
+      }
+    }
+  } catch {
+    // Config editing is optional and may be unavailable in a restricted profile.
+  }
+  if (sources.size === 0) await readMagpieConfigFiles(sources);
+  if (sources.size > 0) magpieSourceCache = { sources, expiresAt: Date.now() + 30_000 };
+  return sources;
+}
+
+async function localMagpieBase() {
+  let port = 3425;
+  try {
+    const file = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'settings.json');
+    const settings = JSON.parse(await readFile(file, 'utf8'));
+    if (Number.isInteger(settings.port) && settings.port > 0 && settings.port <= 65535) port = settings.port;
+  } catch {
+    // The default gateway address also works without a local installation.
+  }
+  return `http://127.0.0.1:${port}`;
+}
+
+async function magpieUsageUrls(ctx, cfg, provider) {
+  const configured = normalizeMagpieBase(cfg.magpieBaseUrl);
+  if (configured) return [magpieQuotaUrl(configured)];
+  const sources = await magpieProviderSources(ctx);
+  if (provider && sources.has(provider)) return [magpieQuotaUrl(sources.get(provider))];
+  const bases = [...new Set([...sources.values()].map(normalizeMagpieBase).filter(Boolean))];
+  if (bases.length > 0) return bases.map(magpieQuotaUrl);
+  const environment = normalizeMagpieBase(process.env.MAGPIE_ADDR);
+  if (environment) return [magpieQuotaUrl(environment)];
+  return [magpieQuotaUrl(await localMagpieBase())];
+}
+
+async function readMagpie(ctx, cfg, signal, provider) {
+  try {
+    const urls = await magpieUsageUrls(ctx, cfg, provider);
     const key = await credentialValue(ctx, cfg.magpieApiKeyRef);
-    const cacheKey = `${url}\u0000${createHash('sha256').update(key).digest('hex')}`;
-    const cached = magpieCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return { cards: cached.cards };
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-      redirect: 'error',
-      // Magpie gives its upstream readers 12 seconds.
-      signal: combineSignal(signal, 15_000),
-    });
-    if (!response.ok) throw Object.assign(new Error('Magpie usage request failed'), {
-      status: response.status, code: [401, 403].includes(response.status) ? 'invalid-auth' : 'upstream-error',
-    });
-    const payload = await response.json().catch(() => {
-      throw Object.assign(new Error('Invalid gateway JSON'), { code: 'invalid-response' });
-    });
-    const cards = Array.isArray(payload) ? payload : payload?.data;
-    if (!Array.isArray(cards)) throw Object.assign(new Error('Missing quota cards'), { code: 'invalid-response' });
-    magpieCache.set(cacheKey, { cards, expiresAt: Date.now() + 30_000 });
-    return { cards };
+    const fingerprint = createHash('sha256').update(key).digest('hex');
+    const cards = [];
+    let any = false;
+    let lastError = null;
+    for (const url of urls) {
+      const cacheKey = `${url}\u0000${fingerprint}`;
+      const cached = magpieCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        cards.push(...cached.cards);
+        any = true;
+        continue;
+      }
+      try {
+        const response = await fetch(url, {
+          method: 'GET',
+          headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+          redirect: 'error',
+          // Magpie gives its upstream readers 12 seconds.
+          signal: combineSignal(signal, 15_000),
+        });
+        if (!response.ok) throw Object.assign(new Error('Magpie usage request failed'), {
+          status: response.status, code: [401, 403].includes(response.status) ? 'invalid-auth' : 'upstream-error',
+        });
+        const payload = await response.json().catch(() => {
+          throw Object.assign(new Error('Invalid gateway JSON'), { code: 'invalid-response' });
+        });
+        const next = Array.isArray(payload) ? payload : payload?.data;
+        if (!Array.isArray(next)) throw Object.assign(new Error('Missing quota cards'), { code: 'invalid-response' });
+        magpieCache.set(cacheKey, { cards: next, expiresAt: Date.now() + 30_000 });
+        cards.push(...next);
+        any = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (any) return { cards };
+    throw lastError || Object.assign(new Error('No Magpie gateway'), { code: 'invalid-response' });
   } catch (error) {
-    return { error: sanitizedError(error, 'Could not load Magpie usage') };
+    return { error: sanitizedError(error, 'Could not reach the Magpie gateway') };
   }
 }
 
@@ -532,7 +668,7 @@ async function queryCodex(ctx, cfg, signal) {
         authorization: `Bearer ${credential.accessToken}`,
         ...(credential.accountId ? { 'chatgpt-account-id': credential.accountId } : {}),
         'content-type': 'application/json',
-        'user-agent': 'dsh-budget-view/0.5.0',
+        'user-agent': 'dsh-budget-view/0.5.1',
       },
       signal: requestSignal,
     });
@@ -635,7 +771,7 @@ async function queryFx(cfg, signal, force = false) {
       method: 'GET',
       headers: {
         accept: 'application/json',
-        'user-agent': 'dsh-budget-view/0.5.0',
+        'user-agent': 'dsh-budget-view/0.5.1',
       },
       signal: combineSignal(signal, 8_000),
     });
@@ -721,15 +857,32 @@ async function queryDeepseek(ctx, cfg, model, signal) {
   }
 }
 
+async function queryNativeDeepseek(ctx, cfg, model, signal) {
+  const upstream = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
+  const result = await queryDeepseek(ctx, cfg, upstream, signal);
+  if (!result.deepseek?.balance) return null;
+  result.deepseek.source = 'native';
+  result.deepseek.fallback = 'magpie-missing';
+  return result;
+}
+
 async function queryBudget(ctx, cfg, provider, model, signal, report) {
   const kind = budgetKind(provider, model);
   if (!kind) return { kind: 'none' };
   if (cfg.budgetSource !== 'native') {
-    report ||= await readMagpie(ctx, cfg, signal);
+    report ||= await readMagpie(ctx, cfg, signal, provider);
     const ids = kind === 'deepseek' ? ['deepseek', 'deepseek-ai'] : [kind];
     if (cfg.budgetSource === 'magpie' || isMagpieProvider(provider)
       || report.cards?.some(card => card && ids.includes(card.provider))) {
-      return queryMagpie(ctx, cfg, kind, model, signal, report);
+      const result = await queryMagpie(ctx, cfg, kind, model, signal, report);
+      // A remote Magpie may hide its DeepSeek balance card. The wallet still
+      // exists in DSH's own credentials, so show that instead of a dash.
+      if (kind === 'deepseek' && (cfg.budgetSource === 'magpie' || isMagpieProvider(provider))
+        && result.deepseek?.error?.code === 'missing-credentials' && !result.deepseek.balance) {
+        const native = await queryNativeDeepseek(ctx, cfg, model, signal);
+        if (native) return native;
+      }
+      return result;
     }
   } else if (isMagpieProvider(provider)) {
     return queryMagpie(ctx, cfg, kind, model, signal, {
@@ -818,5 +971,3 @@ export function apply(ctx) {
     },
   });
 }
-
-

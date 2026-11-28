@@ -490,10 +490,11 @@ window.__ModuleLoader__.load({
       'settings.budgetSource.native': '原生',
       'settings.budgetSource.magpie': 'Magpie',
       'settings.magpieBase': 'Magpie 网关地址',
-      'settings.magpieBase.desc': '留空自动读取 MAGPIE_ADDR 或 Magpie 设置中的端口，默认 http://127.0.0.1:3425。',
+      'settings.magpieBase.desc': '留空自动读取 DSH 中 magpie / magpie-responses / magpie-anthropic 的 baseURL，再回退 MAGPIE_ADDR 或本机端口。',
       'settings.magpieRef': 'Magpie 网关凭据引用',
-      'settings.magpieRef.desc': '本机通常无需认证；远程网关填写已保存的网关 Key 引用。',
+      'settings.magpieRef.desc': '本机通常无需认证；远程网关可填写已保存的网关 Key 引用。',
       'budget.magpieSource': '来源：Magpie · 读取时间：{time}{stale}',
+      'budget.nativeFallback': 'Magpie 未提供 DeepSeek 余额，显示 DSH 已配置的 DeepSeek 官方余额',
       'budget.stale': '（缓存）',
       'settings.saved': '已保存',
       'settings.saving': '正在保存…',
@@ -594,10 +595,11 @@ window.__ModuleLoader__.load({
       'settings.budgetSource.native': 'Native',
       'settings.budgetSource.magpie': 'Magpie',
       'settings.magpieBase': 'Magpie gateway URL',
-      'settings.magpieBase.desc': 'Leave empty to use MAGPIE_ADDR or the port in Magpie settings; defaults to http://127.0.0.1:3425.',
+      'settings.magpieBase.desc': 'Leave empty to reuse the baseURL of DSH’s magpie / magpie-responses / magpie-anthropic providers, then MAGPIE_ADDR or the local port.',
       'settings.magpieRef': 'Magpie gateway credential reference',
-      'settings.magpieRef.desc': 'Local access usually needs no authentication. For a remote gateway, use its saved key reference.',
+      'settings.magpieRef.desc': 'Local access usually needs no authentication. A remote gateway can use its saved key reference.',
       'budget.magpieSource': 'Source: Magpie · Read at: {time}{stale}',
+      'budget.nativeFallback': 'Magpie has no DeepSeek balance card; showing the DeepSeek balance configured in DSH',
       'budget.stale': ' (cached)',
       'settings.saved': 'Saved',
       'settings.saving': 'Saving…',
@@ -692,10 +694,12 @@ window.__ModuleLoader__.load({
       return null;
     }
     function magpieSourceTitle(value, t) {
-      return value?.source === 'magpie' ? `\n${format(t, 'budget.magpieSource', {
+      const source = value?.source === 'magpie' ? `\n${format(t, 'budget.magpieSource', {
         time: value.readAt ? resetTime(value.readAt, t) : '—',
         stale: value.stale ? format(t, 'budget.stale') : '',
       })}` : '';
+      const fallback = value?.fallback === 'magpie-missing' ? `\n${format(t, 'budget.nativeFallback')}` : '';
+      return source + fallback;
     }
     function symbolFor(currency) {
       return currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : currency ? `${currency} ` : '—';
@@ -1269,5 +1273,3 @@ window.__ModuleLoader__.load({
     return { name: 'dsh-budget-view', inject, apply };
   },
 });
-
-
