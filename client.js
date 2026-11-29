@@ -430,8 +430,14 @@ window.__ModuleLoader__.load({
       'mode.offpeak': '波谷',
       'plan.unknown': '方案未知',
       'reset.unknown': '未知',
+      'keyQuota.label': '密钥',
+      'keyQuota.total': '总额',
+      'keyQuota.title': 'Magpie 网关密钥「{key}」额度：\n{lines}',
+      'keyQuota.line': '{window} 剩余 {percent}%（重置 {reset}）',
+      'keyQuota.hint': '该密钥受额度 / 模型 / 账号限制，Magpie 只返回它自己的额度；在 Magpie 的 Gateway keys 中为它开启 Quotas 后可读取模型额度。',
       'error.codex': '无法读取 Codex 用量：{message}',
       'error.deepseek': '无法读取余额：{message}',
+      'error.gateway-key-held': '网关密钥受限，Magpie 未允许它读取模型额度',
       'error.rpc': '数据请求失败',
       'settings.title': '额度栏设置',
       'settings.display': '显示与刷新',
@@ -490,9 +496,9 @@ window.__ModuleLoader__.load({
       'settings.budgetSource.native': '原生',
       'settings.budgetSource.magpie': 'Magpie',
       'settings.magpieBase': 'Magpie 网关地址',
-      'settings.magpieBase.desc': '留空自动读取 DSH 中 magpie / magpie-responses / magpie-anthropic 的 baseURL，再回退 MAGPIE_ADDR 或本机端口。',
-      'settings.magpieRef': 'Magpie 网关凭据引用',
-      'settings.magpieRef.desc': '本机通常无需认证；远程网关可填写已保存的网关 Key 引用。',
+      'settings.magpieBase.desc': '留空自动读取当前提供商（或 DSH 中 magpie* 提供商）的 baseURL，再回退 MAGPIE_ADDR 或本机端口。支持反向代理域名。',
+      'settings.magpieRef': 'Magpie 网关凭据引用或密钥',
+      'settings.magpieRef.desc': '可填 DSH 凭据键名 / 环境变量名，也可直接粘贴网关密钥；保留默认值时自动使用所选提供商的 apiKeyEnv，再回退 MAGPIE_GATEWAY_KEY。',
       'budget.magpieSource': '来源：Magpie · 读取时间：{time}{stale}',
       'budget.nativeFallback': 'Magpie 未提供 DeepSeek 余额，显示 DSH 已配置的 DeepSeek 官方余额',
       'budget.stale': '（缓存）',
@@ -535,8 +541,14 @@ window.__ModuleLoader__.load({
       'mode.offpeak': 'off-peak',
       'plan.unknown': 'plan unknown',
       'reset.unknown': 'unknown',
+      'keyQuota.label': 'Key',
+      'keyQuota.total': 'total',
+      'keyQuota.title': 'Magpie gateway key “{key}” allowance:\n{lines}',
+      'keyQuota.line': '{window} {percent}% left (resets {reset})',
+      'keyQuota.hint': 'The key is held to a budget, models or accounts, so Magpie reports only its own allowance; turn on Quotas for it under Magpie’s Gateway keys to read model quotas.',
       'error.codex': 'Codex usage unavailable: {message}',
       'error.deepseek': 'Balance unavailable: {message}',
+      'error.gateway-key-held': 'The gateway key is limited and Magpie has not allowed it to read model quotas',
       'error.rpc': 'Data request failed',
       'settings.title': 'Budget view settings',
       'settings.display': 'Display and refresh',
@@ -595,9 +607,9 @@ window.__ModuleLoader__.load({
       'settings.budgetSource.native': 'Native',
       'settings.budgetSource.magpie': 'Magpie',
       'settings.magpieBase': 'Magpie gateway URL',
-      'settings.magpieBase.desc': 'Leave empty to reuse the baseURL of DSH’s magpie / magpie-responses / magpie-anthropic providers, then MAGPIE_ADDR or the local port.',
-      'settings.magpieRef': 'Magpie gateway credential reference',
-      'settings.magpieRef.desc': 'Local access usually needs no authentication. A remote gateway can use its saved key reference.',
+      'settings.magpieBase.desc': 'Leave empty to reuse the selected provider’s baseURL (or DSH’s magpie* providers), then MAGPIE_ADDR or the local port. A reverse-proxy domain works.',
+      'settings.magpieRef': 'Magpie gateway credential or key',
+      'settings.magpieRef.desc': 'A DSH credential name or environment variable, or the gateway key itself pasted here. With the default left in place, the selected provider’s apiKeyEnv is tried first, then MAGPIE_GATEWAY_KEY.',
       'budget.magpieSource': 'Source: Magpie · Read at: {time}{stale}',
       'budget.nativeFallback': 'Magpie has no DeepSeek balance card; showing the DeepSeek balance configured in DSH',
       'budget.stale': ' (cached)',
@@ -665,6 +677,49 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(date.getTime())) return format(t, 'reset.unknown');
       return new Intl.DateTimeFormat(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date);
     }
+    function keyQuotaWindow(limit, t) {
+      const period = limit?.period || '';
+      if (period === 'hours' && limit.hours > 0) return `${limit.hours}h`;
+      if (period === 'days' && limit.days > 0) return `${limit.days}d`;
+      if (period === 'week') return '7d';
+      if (period === 'day') return '1d';
+      if (period === 'month') return '1M';
+      if (period === 'total') return format(t, 'keyQuota.total');
+      if (period === 'account') {
+        const text = String(limit.accountWindow || '').toLowerCase();
+        if (text.includes('5') && text.includes('hour')) return '5h';
+        if (text.includes('week') || text.includes('7')) return '7d';
+        if (text.includes('month')) return '1M';
+        if (text.includes('day')) return '1d';
+      }
+      return period;
+    }
+    // The key's own allowance ("5h 62% · 7d 81%") when Magpie refuses its
+    // provider cards to a key held to a budget, some models or some accounts.
+    function keyQuotaSummary(keyQuota, t) {
+      const limits = Array.isArray(keyQuota?.limits) ? keyQuota.limits : [];
+      return limits.slice(0, 2).map(limit => {
+        const label = keyQuotaWindow(limit, t);
+        const percent = Number.isFinite(limit.remainingPercent) ? `${Math.round(limit.remainingPercent)}%` : '—';
+        return `${label} ${percent}`.trim();
+      }).filter(Boolean).join(' · ');
+    }
+    function failureText(value, t) {
+      if (!value) return '';
+      if (value.code === 'gateway-key-held') return format(t, 'error.gateway-key-held');
+      return value.message || '';
+    }
+    function keyQuotaTitle(keyQuota, t) {
+      if (!keyQuota) return '';
+      const limits = Array.isArray(keyQuota.limits) ? keyQuota.limits : [];
+      const lines = limits.map(limit => format(t, 'keyQuota.line', {
+        window: keyQuotaWindow(limit, t) || '—',
+        percent: Number.isFinite(limit.remainingPercent) ? String(Math.round(limit.remainingPercent)) : '—',
+        reset: limit.resetAt ? resetTime(limit.resetAt, t) : format(t, 'reset.unknown'),
+      })).join('\n');
+      const hint = keyQuota.quotas === false ? `\n${format(t, 'keyQuota.hint')}` : '';
+      return `\n${format(t, 'keyQuota.title', { key: keyQuota.key || '—', lines })}${hint}`;
+    }
     function amount(value, digits = 2) {
       const n = Number(value);
       return Number.isFinite(n) ? n.toFixed(digits) : '—';
@@ -679,19 +734,24 @@ window.__ModuleLoader__.load({
       const n = Number(usage?.[key]);
       return Number.isFinite(n) ? n : 0;
     }
+    function upstreamKind(model) {
+      const upstream = typeof model === 'string' ? model.split('/')[0].trim().toLowerCase() : '';
+      if (upstream === 'codex') return 'codex';
+      if (upstream === 'opencode-go') return 'opencode-go';
+      if (upstream === 'deepseek' || upstream === 'deepseek-ai') return 'deepseek';
+      return null;
+    }
     function kindFor(current) {
       if (!current) return null;
-      if (['magpie', 'magpie-responses', 'magpie-anthropic'].includes(current.provider)) {
-        const upstream = (current.model || '').split('/')[0];
-        if (upstream === 'codex') return 'codex';
-        if (upstream === 'opencode-go') return 'opencode-go';
-        if (upstream === 'deepseek' || upstream === 'deepseek-ai') return 'deepseek';
-        return null;
-      }
+      // Native routes own their quotas; a hand-declared gateway route may be
+      // named anything, so its model ids name the upstream that is spent.
       if (current.provider === 'openai-codex') return 'codex';
       if (current.provider === 'opencode-go') return 'opencode-go';
+      if (/magpie/i.test(current.provider || '')) {
+        return upstreamKind(current.model) ?? (/^deepseek/i.test(current.model || '') ? 'deepseek' : null);
+      }
       if (/deepseek/i.test(current.provider || '') || /^deepseek/i.test(current.model || '')) return 'deepseek';
-      return null;
+      return upstreamKind(current.model);
     }
     function magpieSourceTitle(value, t) {
       const source = value?.source === 'magpie' ? `\n${format(t, 'budget.magpieSource', {
@@ -840,19 +900,25 @@ window.__ModuleLoader__.load({
       if (kind === 'codex' || kind === 'opencode-go') {
         const quota = data?.kind === kind ? (kind === 'codex' ? data.codex : data.opencodeGo) : null;
         const available = Boolean(quota?.available);
+        const keyText = keyQuotaSummary(quota?.keyQuota, t);
+        const keyLabel = keyText ? `${format(t, 'keyQuota.label')} ${keyText}` : '';
         const five = available && quota.fiveHour ? `${Math.round(quota.fiveHour.remainingPercent)}%` : '—';
         const week = available && quota.weekly ? `${Math.round(quota.weekly.remainingPercent)}%` : '—';
-        text = available
-          ? `${format(t, 'codex.fiveHour', { percent: five })} · ${format(t, 'codex.sevenDay', { percent: week })}`
-          : format(t, 'codex.unavailable');
-        if (kind === 'opencode-go') text = `OpenCode Go · ${text}`;
-        const failure = error ? format(t, 'error.rpc') : quota?.error ? format(t, `error.${kind}`, { message: quota.error.message || '' }) : '';
+        if (!available && keyLabel) {
+          text = keyLabel;
+        } else {
+          text = available
+            ? `${format(t, 'codex.fiveHour', { percent: five })} · ${format(t, 'codex.sevenDay', { percent: week })}`
+            : format(t, 'codex.unavailable');
+          if (kind === 'opencode-go') text = `OpenCode Go · ${text}`;
+        }
+        const failure = error ? format(t, 'error.rpc') : quota?.error ? format(t, `error.${kind}`, { message: failureText(quota.error, t) }) : '';
         title = format(t, `${kind}.title`, {
           plan: quota?.planType || format(t, 'plan.unknown'),
           fiveReset: resetTime(quota?.fiveHour?.resetAt, t),
           weekReset: resetTime(quota?.weekly?.resetAt, t),
           error: failure,
-        }) + magpieSourceTitle(quota, t);
+        }) + magpieSourceTitle(quota, t) + keyQuotaTitle(quota?.keyQuota, t);
       } else {
         const deepseek = data?.kind === 'deepseek' ? data.deepseek : null;
         const balance = deepseek?.balance;
@@ -861,16 +927,21 @@ window.__ModuleLoader__.load({
         const fxRate = Number(fx?.rate ?? settings.usdToCnyRate);
         const cost = sessionCost(activity?.days, timeline?.cost, usage, settings, deepseek?.pricingTable, price, current?.model);
         const balanceText = balance ? `${symbolFor(balance.currency)}${amount(balance.totalBalance)}` : '—';
+        const keyText = keyQuotaSummary(deepseek?.keyQuota, t);
         const costInfo = cost ? costDisplay(cost.cny, settings, balance?.currency, fxRate) : null;
         const peakInfo = cost ? costDisplay(cost.peakCny, settings, balance?.currency, fxRate) : null;
         const offInfo = cost ? costDisplay(cost.offCny, settings, balance?.currency, fxRate) : null;
         const costText = costInfo ? `≈${costInfo.text}` : '—';
         const parts = [];
-        if (settings.showBalance) parts.push(format(t, 'deepseek.balance', { amount: balanceText }));
+        if (settings.showBalance) {
+          parts.push(balance || !keyText
+            ? format(t, 'deepseek.balance', { amount: balanceText })
+            : `${format(t, 'keyQuota.label')} ${keyText}`);
+        }
         if (settings.showCost) parts.push(format(t, 'deepseek.cost', { amount: costText }));
         if (parts.length === 0) return null;
         text = parts.join(' · ');
-        const failure = error ? format(t, 'error.rpc') : deepseek?.error ? format(t, 'error.deepseek', { message: deepseek.error.message || '' }) : '';
+        const failure = error ? format(t, 'error.rpc') : deepseek?.error ? format(t, 'error.deepseek', { message: failureText(deepseek.error, t) }) : '';
         const mode = price
           ? format(t, settings.useOffpeakPricing ? (price.offpeakActive ? 'mode.offpeak' : 'mode.peak') : 'mode.peak')
           : '—';
@@ -898,7 +969,7 @@ window.__ModuleLoader__.load({
           fx: fxLabel(fx, settings, t),
           source: sourceText,
           error: failure,
-        }) + magpieSourceTitle(deepseek, t);
+        }) + magpieSourceTitle(deepseek, t) + keyQuotaTitle(deepseek?.keyQuota, t);
       }
       return h('span', {
         className: 'dshBudgetView_pill',
@@ -938,14 +1009,42 @@ window.__ModuleLoader__.load({
       const plainParts = [];
       const quotaChips = [];
       let deepseekChip = null;
+      let keyQuotaShown = false;
       const showChipLabels = settings.heroDensity !== 'compact' || !settings.heroShowIcons;
 
       for (const [provider, quota, wanted] of [['codex', codex, wantsCodex], ['opencode-go', opencodeGo, wantsOpencodeGo]]) {
         if (!wanted) continue;
         const available = Boolean(quota?.available);
+        const keyText = keyQuotaSummary(quota?.keyQuota, t);
+        const keyLabel = keyText ? `${format(t, 'keyQuota.label')} ${keyText}` : '';
         const five = available && quota.fiveHour ? `${Math.round(quota.fiveHour.remainingPercent)}%` : '—';
         const week = available && quota.weekly ? `${Math.round(quota.weekly.remainingPercent)}%` : '—';
-        const failure = error ? format(t, 'error.rpc') : quota?.error ? format(t, `error.${provider}`, { message: quota.error.message || '' }) : '';
+        const failure = error ? format(t, 'error.rpc') : quota?.error ? format(t, `error.${provider}`, { message: failureText(quota.error, t) }) : '';
+        if (!available && keyLabel) {
+          // One gateway key serves every upstream, so show its allowance once
+          // instead of repeating the same chip for Codex and OpenCode Go.
+          if (keyQuotaShown) continue;
+          keyQuotaShown = true;
+          const keyTitle = keyQuotaTitle(quota.keyQuota, t).replace(/^\n/, '');
+          titleLines.push(keyTitle);
+          if (settings.heroStyle === 'chips') {
+            quotaChips.push(h('span', {
+              key: 'magpie-key',
+              className: 'dshBudgetView_chip',
+              'data-density': settings.heroDensity,
+              'data-hero-provider': 'magpie-key',
+              title: keyTitle,
+              'aria-label': keyLabel,
+            },
+              settings.heroShowIcons ? sparkGlyph('dshBudgetView_chipIcon') : null,
+              h('span', { className: 'dshBudgetView_chipLabel' }, format(t, 'keyQuota.label')),
+              h('span', { className: 'dshBudgetView_chipValue' }, keyText),
+            ));
+          } else {
+            plainParts.push(keyLabel);
+          }
+          continue;
+        }
         const title = format(t, `${provider}.title`, {
           plan: quota?.planType || format(t, 'plan.unknown'),
           fiveReset: resetTime(quota?.fiveHour?.resetAt, t),
@@ -976,11 +1075,13 @@ window.__ModuleLoader__.load({
       if (wantsDeepseek) {
         const balance = deepseek?.balance;
         const balanceText = balance ? `${symbolFor(balance.currency)}${amount(balance.totalBalance)}` : '—';
+        const keyText = keyQuotaSummary(deepseek?.keyQuota, t);
+        const keyLabel = keyText ? `${format(t, 'keyQuota.label')} ${keyText}` : '';
         const price = deepseek?.pricing;
         const peak = typeof price?.offpeakActive === 'boolean' ? !price.offpeakActive : isPeakNow(settings);
         const peakText = format(t, peak ? 'peak.peak' : 'peak.offpeak');
         const peakTitle = format(t, peak ? 'peak.peak.title' : 'peak.offpeak.title');
-        const failure = error ? format(t, 'error.rpc') : deepseek?.error ? format(t, 'error.deepseek', { message: deepseek.error.message || '' }) : '';
+        const failure = error ? format(t, 'error.rpc') : deepseek?.error ? format(t, 'error.deepseek', { message: failureText(deepseek.error, t) }) : '';
         const title = [format(t, 'deepseek.heroTitle', {
           total: balance?.totalBalance ?? '—',
           granted: balance?.grantedBalance || '—',
@@ -989,7 +1090,30 @@ window.__ModuleLoader__.load({
           error: failure,
         }), peakTitle].join('\n') + magpieSourceTitle(deepseek, t);
         titleLines.push(title);
-        if (settings.heroStyle === 'chips') {
+        if (!balance && keyLabel) {
+          // No DeepSeek wallet card: a held gateway key's own allowance is the
+          // only reading the gateway will give us.
+          if (!keyQuotaShown) {
+            keyQuotaShown = true;
+            const keyTitle = keyQuotaTitle(deepseek.keyQuota, t).replace(/^\n/, '');
+            titleLines.push(keyTitle);
+            if (settings.heroStyle === 'chips') {
+              deepseekChip = h('span', {
+                className: 'dshBudgetView_chip',
+                'data-density': settings.heroDensity,
+                'data-hero-provider': 'magpie-key',
+                title: keyTitle,
+                'aria-label': keyLabel,
+              },
+                settings.heroShowIcons ? sparkGlyph('dshBudgetView_chipIcon') : null,
+                h('span', { className: 'dshBudgetView_chipLabel' }, format(t, 'keyQuota.label')),
+                h('span', { className: 'dshBudgetView_chipValue' }, keyText),
+              );
+            } else {
+              plainParts.push(keyLabel);
+            }
+          }
+        } else if (settings.heroStyle === 'chips') {
           deepseekChip = h('span', {
             className: 'dshBudgetView_chip',
             'data-density': settings.heroDensity,

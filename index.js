@@ -115,37 +115,64 @@ const deepseekCache = new Map();
 const fxCache = new Map();
 const magpieCache = new Map();
 
+// DSH's custom-provider card lets the user choose any lowercase route id, so
+// a gateway is usually called `magpie`, `magpie-api` or `magpie-gateway`
+// instead of one of the three routes DSH ships. The model ids still name the
+// upstream, which is what actually spends the quota.
 function isMagpieProvider(provider) {
-  return ['magpie', 'magpie-responses', 'magpie-anthropic'].includes(provider);
+  return typeof provider === 'string' && /magpie/i.test(provider);
 }
 
-function budgetKind(provider, model) {
-  // A gateway's model id names its upstream. Check it before the model name:
-  // opencode-go/deepseek-v4-pro consumes Go quota, not a DeepSeek wallet.
-  if (isMagpieProvider(provider)) {
-    const upstream = model.split('/')[0];
-    if (upstream === 'codex') return 'codex';
-    if (upstream === 'opencode-go') return 'opencode-go';
-    if (upstream === 'deepseek' || upstream === 'deepseek-ai') return 'deepseek';
-    return null;
-  }
-  if (provider === 'openai-codex') return 'codex';
-  if (provider === 'opencode-go') return 'opencode-go';
-  if (/deepseek/i.test(provider) || /^deepseek/i.test(model)) return 'deepseek';
+function upstreamKind(model) {
+  const upstream = typeof model === 'string' ? model.split('/')[0].trim().toLowerCase() : '';
+  if (upstream === 'codex') return 'codex';
+  if (upstream === 'opencode-go') return 'opencode-go';
+  if (upstream === 'deepseek' || upstream === 'deepseek-ai') return 'deepseek';
   return null;
 }
 
+function budgetKind(provider, model) {
+  // Native providers come first: `openai-codex` and `opencode-go` name their
+  // own quota and must not be mistaken for a gateway route.
+  if (provider === 'openai-codex') return 'codex';
+  if (provider === 'opencode-go') return 'opencode-go';
+  if (isMagpieProvider(provider)) {
+    // A gateway's model id names its upstream. Check it before the model name:
+    // opencode-go/deepseek-v4-pro consumes Go quota, not a DeepSeek wallet.
+    return upstreamKind(model) ?? (/^deepseek/i.test(model) ? 'deepseek' : null);
+  }
+  if (/deepseek/i.test(provider) || /^deepseek/i.test(model)) return 'deepseek';
+  // A hand-declared gateway route need not carry the word magpie; its model
+  // ids still say which upstream allowance the request spends.
+  return upstreamKind(model);
+}
+
+// The conventional references the plugin itself documents: an unresolved one
+// means "this gateway needs no key", not a key someone pasted.
+const CONVENTIONAL_GATEWAY_REFS = new Set(['MAGPIE_GATEWAY_KEY', 'MAGPIE_API_KEY']);
+
 async function credentialValue(ctx, ref) {
+  const name = typeof ref === 'string' ? ref.trim() : '';
+  if (!name) return '';
   try {
-    const resolved = await ctx.get('credentials')?.resolve(ref);
+    const resolved = await ctx.get('credentials')?.resolve(name);
     if (typeof resolved?.value === 'string' && resolved.value.trim()) return resolved.value.trim();
   } catch {
     // Installations without the optional credentials service use their environment.
   }
-  return process.env[ref]?.trim() || '';
+  return process.env[name]?.trim() || '';
 }
 
-let magpieSourceCache = null;
+// The field is documented as a credential reference, but users paste the
+// gateway key itself. An unresolved value that is not one of the conventional
+// references is used as the key, so a pasted key works whatever its shape.
+function pastedGatewayKey(value) {
+  const text = typeof value === 'string' ? value.trim().replace(/^Bearer\s+/i, '') : '';
+  if (!text || CONVENTIONAL_GATEWAY_REFS.has(text)) return '';
+  return text;
+}
+
+let providerConfigCache = null;
 
 function normalizeMagpieBase(value) {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -154,36 +181,57 @@ function normalizeMagpieBase(value) {
   try {
     const url = new URL(address);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
-    url.search = '';
+    // Keep a query: Magpie also accepts a gateway key as `?key=`, and a
+    // reverse proxy may add its own parameters. Only the path's own trailing
+    // slashes go, never a slash at the end of a query value.
     url.hash = '';
-    return url.href.replace(/\/+$/, '');
+    url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+    return url.href;
   } catch {
     return null;
   }
 }
 
-function magpieQuotaUrl(base) {
+function magpieApiUrl(base, leaf) {
   const url = new URL(base);
   const path = url.pathname.replace(/\/+$/, '');
-  url.pathname = /\/v1\/magpie\/quotas$/.test(path) ? path : `${path.replace(/\/v1$/, '')}/v1/magpie/quotas`;
-  url.search = '';
+  const tail = `/v1/magpie/${leaf}`;
+  if (path.endsWith(tail) || path.endsWith(`/magpie/${leaf}`)) {
+    url.hash = '';
+    return url.href;
+  }
+  const root = path
+    .replace(/\/v1\/magpie\/[^/]+$/, '')
+    .replace(/\/magpie\/[^/]+$/, '')
+    .replace(/\/v1(?:\/magpie)?$/, '');
+  url.pathname = `${root}${tail}`;
   url.hash = '';
   return url.href;
 }
 
-function collectMagpieProviders(config, sources) {
-  const providers = config?.providers;
-  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return;
-  for (const [id, provider] of Object.entries(providers)) {
-    if (!isMagpieProvider(id) || sources.has(id)) continue;
-    const base = normalizeMagpieBase(provider?.baseURL);
-    if (base) sources.set(id, base);
+function collectProviderConfigs(config, providers) {
+  const entries = config?.providers;
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return;
+  for (const [id, profile] of Object.entries(entries)) {
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) continue;
+    const baseUrl = normalizeMagpieBase(profile.baseURL);
+    const apiKeyEnv = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : '';
+    if (!baseUrl && !apiKeyEnv) continue;
+    const previous = providers.get(id) ?? {};
+    providers.set(id, {
+      baseUrl: previous.baseUrl || baseUrl,
+      apiKeyEnv: previous.apiKeyEnv || apiKeyEnv,
+    });
   }
+}
+
+function unquoteYamlScalar(value) {
+  return String(value).replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '');
 }
 
 // A profile patch is the last-resort discovery path when the live Config
 // service is unavailable. It only needs the provider blocks, not full YAML.
-function parseMagpieProvidersYaml(text, sources) {
+function parseProviderConfigsYaml(text, providers) {
   let providersIndent = null;
   let childIndent = null;
   let current = null;
@@ -211,16 +259,24 @@ function parseMagpieProvidersYaml(text, sources) {
     }
     if (childIndent === null) childIndent = indent;
     if (indent === childIndent) {
-      current = isMagpieProvider(key) ? key : null;
+      current = key;
+      if (!providers.has(current)) providers.set(current, {});
       continue;
     }
-    if (!current || key !== 'baseURL') continue;
-    const base = normalizeMagpieBase(value.replace(/^['"]|['"]$/g, ''));
-    if (base && !sources.has(current)) sources.set(current, base);
+    if (!current || indent !== childIndent + 2) continue;
+    const info = providers.get(current) ?? {};
+    if (key === 'baseURL') {
+      const base = normalizeMagpieBase(unquoteYamlScalar(value));
+      if (base) info.baseUrl = base;
+    } else if (key === 'apiKeyEnv') {
+      const ref = unquoteYamlScalar(value);
+      if (ref) info.apiKeyEnv = ref;
+    }
+    providers.set(current, info);
   }
 }
 
-async function readMagpieConfigFiles(sources) {
+async function readProviderConfigFiles(providers) {
   const paths = [];
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
   const profileDir = process.env.DSH_PROFILE_DIR;
@@ -237,32 +293,32 @@ async function readMagpieConfigFiles(sources) {
   paths.push(join(home, 'cordis.patch.yml'));
   for (const path of [...new Set(paths)]) {
     try {
-      parseMagpieProvidersYaml(await readFile(path, 'utf8'), sources);
+      parseProviderConfigsYaml(await readFile(path, 'utf8'), providers);
     } catch {
       // Missing or unreadable profile files are normal on a fresh install.
     }
   }
 }
 
-// DSH keeps the configured Magpie routes (including a remote gateway's
-// baseURL) in the live Config service. Downloading the plugin therefore
-// works without asking the user to duplicate that address in its settings.
-async function magpieProviderSources(ctx) {
-  if (magpieSourceCache && magpieSourceCache.expiresAt > Date.now()) return magpieSourceCache.sources;
-  const sources = new Map();
+// DSH keeps every configured route (including a hand-declared Magpie's
+// baseURL and apiKeyEnv) in the live Config service. Downloading the plugin
+// therefore works without asking the user to duplicate either in settings.
+async function providerConfigs(ctx) {
+  if (providerConfigCache && providerConfigCache.expiresAt > Date.now()) return providerConfigCache.providers;
+  const providers = new Map();
   try {
     const rows = ctx.get?.('configEditor')?.configuration?.() || [];
     for (const row of rows) {
       for (const config of [row?.entry?.options?.config, row?.inherited, row?.override]) {
-        collectMagpieProviders(config, sources);
+        collectProviderConfigs(config, providers);
       }
     }
   } catch {
     // Config editing is optional and may be unavailable in a restricted profile.
   }
-  if (sources.size === 0) await readMagpieConfigFiles(sources);
-  if (sources.size > 0) magpieSourceCache = { sources, expiresAt: Date.now() + 30_000 };
-  return sources;
+  if (providers.size === 0) await readProviderConfigFiles(providers);
+  if (providers.size > 0) providerConfigCache = { providers, expiresAt: Date.now() + 30_000 };
+  return providers;
 }
 
 async function localMagpieBase() {
@@ -277,31 +333,160 @@ async function localMagpieBase() {
   return `http://127.0.0.1:${port}`;
 }
 
-async function magpieUsageUrls(ctx, cfg, provider) {
+async function magpieGatewayBases(ctx, cfg, provider, model) {
   const configured = normalizeMagpieBase(cfg.magpieBaseUrl);
-  if (configured) return [magpieQuotaUrl(configured)];
-  const sources = await magpieProviderSources(ctx);
-  if (provider && sources.has(provider)) return [magpieQuotaUrl(sources.get(provider))];
-  const bases = [...new Set([...sources.values()].map(normalizeMagpieBase).filter(Boolean))];
-  if (bases.length > 0) return bases.map(magpieQuotaUrl);
+  if (configured) return [configured];
+  const configs = await providerConfigs(ctx);
+  // A hand-declared route's own endpoint wins, even when the user gave the
+  // route a name that does not mention magpie. Native routes are left alone:
+  // their baseURL is the vendor's, not a gateway.
+  const own = provider && (isMagpieProvider(provider) || upstreamKind(model))
+    ? configs.get(provider)?.baseUrl
+    : null;
+  if (own) return [normalizeMagpieBase(own)].filter(Boolean);
+  const bases = [...new Set([...configs.entries()]
+    .filter(([id]) => isMagpieProvider(id))
+    .map(([, info]) => info.baseUrl)
+    .filter(Boolean)
+    .map(normalizeMagpieBase)
+    .filter(Boolean))];
+  if (bases.length > 0) return bases;
   const environment = normalizeMagpieBase(process.env.MAGPIE_ADDR);
-  if (environment) return [magpieQuotaUrl(environment)];
-  return [magpieQuotaUrl(await localMagpieBase())];
+  if (environment) return [environment];
+  return [await localMagpieBase()];
 }
 
-async function readMagpie(ctx, cfg, signal, provider) {
+// The reference DSH derives when a typed key is stored on a provider route.
+function derivedKeyRef(provider) {
+  return typeof provider === 'string' && provider
+    ? `${provider.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+    : '';
+}
+
+async function magpieGatewayKey(ctx, cfg, provider, model) {
+  const configured = typeof cfg.magpieApiKeyRef === 'string' ? cfg.magpieApiKeyRef.trim() : '';
+  if (configured) {
+    const resolved = await credentialValue(ctx, configured);
+    if (resolved) return resolved;
+    // A pasted key is not a reference: use it as the key itself before trying
+    // the conventional references, so the user's explicit input wins.
+    const pasted = pastedGatewayKey(configured);
+    if (pasted) return pasted;
+  }
+  const configs = await providerConfigs(ctx);
+  // The summary asks for no particular route, so every magpie* route's
+  // derived reference is a candidate: a single hand-declared route stores its
+  // key under one of them. A selected native route has no Magpie ref of its
+  // own, so it only falls back to the conventional ones.
+  let routeRefs = [];
+  if (provider === undefined) {
+    routeRefs = [...configs.entries()]
+      .filter(([id]) => isMagpieProvider(id))
+      .flatMap(([id, info]) => [info.apiKeyEnv, derivedKeyRef(id)]);
+  } else if (isMagpieProvider(provider) || upstreamKind(model)) {
+    routeRefs = [configs.get(provider)?.apiKeyEnv, derivedKeyRef(provider)];
+  }
+  const refs = [...new Set([...routeRefs, 'MAGPIE_GATEWAY_KEY', 'MAGPIE_API_KEY'].filter(Boolean))];
+  for (const ref of refs) {
+    const value = await credentialValue(ctx, ref);
+    if (value) return value;
+  }
+  return '';
+}
+
+async function magpieErrorCode(response) {
   try {
-    const urls = await magpieUsageUrls(ctx, cfg, provider);
-    const key = await credentialValue(ctx, cfg.magpieApiKeyRef);
+    const text = await response.text();
+    if (!text) return '';
+    const payload = JSON.parse(text);
+    const code = payload?.code ?? payload?.error?.code ?? payload?.error;
+    return typeof code === 'string' ? code : '';
+  } catch {
+    // Proxies sometimes answer with a page instead of Magpie's JSON.
+    return '';
+  }
+}
+
+function normalizeMagpieLimit(limit) {
+  if (!limit || typeof limit !== 'object') return null;
+  const tokenLimit = numberOrZero(limit.tokenLimit);
+  const costLimit = numberOrZero(limit.costLimit);
+  const tokensLeft = numberOrZero(limit.tokensLeft);
+  const costLeft = numberOrZero(limit.costLeft);
+  const usedTokens = tokenLimit > 0 ? 1 - tokensLeft / tokenLimit : 0;
+  const usedCost = costLimit > 0 ? 1 - costLeft / costLimit : 0;
+  const reset = typeof limit.reset === 'string' ? new Date(limit.reset) : null;
+  // An unknown reset is Go's zero time, not a date in the year 1.
+  const resetAt = reset && Number.isFinite(reset.getTime()) && !limit.resetUnknown && reset.getUTCFullYear() > 1970
+    ? reset.toISOString()
+    : undefined;
+  return {
+    period: typeof limit.period === 'string' ? limit.period : '',
+    days: Number.isFinite(limit.days) && limit.days > 0 ? limit.days : 0,
+    hours: Number.isFinite(limit.hours) && limit.hours > 0 ? limit.hours : 0,
+    // The window name, never the account it follows: no account details
+    // reach the browser.
+    accountWindow: typeof limit.accountWindow === 'string' ? limit.accountWindow : undefined,
+    remainingPercent: clamp(100 - Math.max(usedTokens, usedCost) * 100),
+    tokensLeft,
+    tokenLimit,
+    costLeft,
+    costLimit,
+    spent: Boolean(limit.spent),
+    resetAt,
+  };
+}
+
+// GET /v1/magpie/limit is a gateway key's own allowance. Magpie refuses its
+// quota cards to a key held to a budget, models or accounts unless its owner
+// turns quota sharing on, so this is the reading that still answers.
+function normalizeMagpieKeyQuota(payload) {
+  if (!payload || typeof payload !== 'object' || payload.limited !== true) return null;
+  const raw = Array.isArray(payload.limits) && payload.limits.length > 0
+    ? payload.limits
+    : payload.limit && typeof payload.limit === 'object' ? [payload.limit] : [];
+  const limits = raw.map(normalizeMagpieLimit).filter(Boolean);
+  if (limits.length === 0) return null;
+  return {
+    key: typeof payload.key === 'string' ? payload.key : '',
+    limits,
+    quotas: payload.quotas === true,
+    heldTo: Array.isArray(payload.heldTo) ? payload.heldTo.filter(value => typeof value === 'string') : [],
+  };
+}
+
+async function readMagpieKeyLimit(base, key, signal) {
+  try {
+    const response = await fetch(magpieApiUrl(base, 'limit'), {
+      method: 'GET',
+      headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      redirect: 'error',
+      signal: combineSignal(signal, 8_000),
+    });
+    if (!response.ok) return null;
+    const payload = await response.json().catch(() => null);
+    return normalizeMagpieKeyQuota(payload);
+  } catch {
+    return null;
+  }
+}
+
+async function readMagpie(ctx, cfg, signal, provider, model) {
+  try {
+    const bases = await magpieGatewayBases(ctx, cfg, provider, model);
+    const key = await magpieGatewayKey(ctx, cfg, provider, model);
     const fingerprint = createHash('sha256').update(key).digest('hex');
     const cards = [];
+    let keyQuota = null;
     let any = false;
     let lastError = null;
-    for (const url of urls) {
+    for (const base of bases) {
+      const url = magpieApiUrl(base, 'quotas');
       const cacheKey = `${url}\u0000${fingerprint}`;
       const cached = magpieCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         cards.push(...cached.cards);
+        keyQuota ||= cached.keyQuota || null;
         any = true;
         continue;
       }
@@ -313,22 +498,36 @@ async function readMagpie(ctx, cfg, signal, provider) {
           // Magpie gives its upstream readers 12 seconds.
           signal: combineSignal(signal, 15_000),
         });
-        if (!response.ok) throw Object.assign(new Error('Magpie usage request failed'), {
-          status: response.status, code: [401, 403].includes(response.status) ? 'invalid-auth' : 'upstream-error',
-        });
+        if (!response.ok) {
+          const code = [401, 403].includes(response.status) ? await magpieErrorCode(response) : '';
+          throw Object.assign(new Error('Magpie usage request failed'), {
+            status: response.status,
+            code: code === 'gateway_key_held'
+              ? 'gateway-key-held'
+              : [401, 403].includes(response.status) ? 'invalid-auth' : 'upstream-error',
+          });
+        }
         const payload = await response.json().catch(() => {
           throw Object.assign(new Error('Invalid gateway JSON'), { code: 'invalid-response' });
         });
         const next = Array.isArray(payload) ? payload : payload?.data;
         if (!Array.isArray(next)) throw Object.assign(new Error('Missing quota cards'), { code: 'invalid-response' });
-        magpieCache.set(cacheKey, { cards: next, expiresAt: Date.now() + 30_000 });
+        magpieCache.set(cacheKey, { cards: next, keyQuota: null, expiresAt: Date.now() + 30_000 });
         cards.push(...next);
         any = true;
       } catch (error) {
         lastError = error;
+        if (error?.code === 'gateway-key-held') {
+          const quota = await readMagpieKeyLimit(base, key, signal);
+          if (quota) {
+            keyQuota ||= quota;
+            any = true;
+            magpieCache.set(cacheKey, { cards: [], keyQuota: quota, expiresAt: Date.now() + 30_000 });
+          }
+        }
       }
     }
-    if (any) return { cards };
+    if (any) return { cards, keyQuota };
     throw lastError || Object.assign(new Error('No Magpie gateway'), { code: 'invalid-response' });
   } catch (error) {
     return { error: sanitizedError(error, 'Could not reach the Magpie gateway') };
@@ -357,7 +556,8 @@ function magpieBalance(text) {
     if (balances.some(value => !value)) return null;
     return balances.find(value => value.currency === 'CNY') || balances[0];
   }
-  const match = text.trim().match(/^(¥|￥|CNY|RMB|\$|USD)\s*(-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)$/i);
+  // Magpie's own wallet text ends with " left"; relays report the bare amount.
+  const match = text.trim().match(/^(¥|￥|CNY|RMB|\$|USD)\s*(-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)(?:\s+left)?$/i);
   if (!match) return null;
   return {
     isAvailable: Number(match[2].replaceAll(',', '')) > 0,
@@ -368,20 +568,25 @@ function magpieBalance(text) {
   };
 }
 
-async function queryMagpie(ctx, cfg, kind, model, signal, report) {
-  const result = report || await readMagpie(ctx, cfg, signal);
+async function queryMagpie(ctx, cfg, kind, model, signal, report, provider) {
+  const result = report || await readMagpie(ctx, cfg, signal, provider, model);
   const ids = kind === 'deepseek' ? ['deepseek', 'deepseek-ai'] : [kind];
   const matches = result.cards?.filter(card => card && ids.includes(card.provider)
     && card.kind === (kind === 'codex' ? 'subscription' : kind === 'deepseek' ? 'balance' : 'plan')) || [];
   // Keep the windows of one account together; never add percentages from accounts.
   matches.sort((a, b) => (Date.parse(b.lastServedAt) || 0) - (Date.parse(a.lastServedAt) || 0));
   const card = matches[0];
+  // A Magpie key held to a budget, models or accounts is refused the provider
+  // cards, but its own allowance is still readable. Show that rather than a
+  // misleading "not configured" or "authentication failed".
+  const keyQuota = result.keyQuota || null;
   let error = result.error || (!card ? { code: 'missing-credentials', message: 'This provider is not configured in Magpie' }
     : card.error ? { code: 'upstream-error', message: 'Magpie could not read this provider allowance' } : null);
+  if (!card && keyQuota && !result.error) error = null;
   const metadata = { source: 'magpie', readAt: card?.readAt || null, stale: Boolean(card?.asOf || card?.readDeferred) };
   if (kind === 'deepseek') {
-    const balance = error ? null : magpieBalance(card.balance);
-    if (!error && !balance) error = { code: 'invalid-response', message: 'Magpie returned an invalid DeepSeek balance' };
+    const balance = error ? null : magpieBalance(card?.balance);
+    if (!error && !balance && !keyQuota) error = { code: 'invalid-response', message: 'Magpie returned an invalid DeepSeek balance' };
     if (balance && Array.isArray(card.balanceSplit)) {
       for (const part of card.balanceSplit) {
         const amount = part && !part.error ? magpieBalance(part.text) : null;
@@ -392,15 +597,17 @@ async function queryMagpie(ctx, cfg, kind, model, signal, report) {
     }
     const upstreamModel = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
     return { kind, deepseek: {
-      ...metadata, balance, error, pricing: pricingFor(upstreamModel, cfg.pricing, cfg.cnHolidays),
+      ...metadata, balance, keyQuota, error, pricing: pricingFor(upstreamModel, cfg.pricing, cfg.cnHolidays),
       pricingTable: pricingTable(cfg.pricing), fx: await queryFx(cfg, signal),
     } };
   }
-  const fiveHour = error ? null : magpieWindow(card.windows, 18000);
-  const weekly = error ? null : magpieWindow(card.windows, 604800);
-  if (!error && (!fiveHour || !weekly)) error = { code: 'invalid-response', message: 'Magpie returned invalid usage windows' };
+  const fiveHour = error ? null : magpieWindow(card?.windows, 18000);
+  const weekly = error ? null : magpieWindow(card?.windows, 604800);
+  if (!error && !keyQuota && (!fiveHour || !weekly)) {
+    error = { code: 'invalid-response', message: 'Magpie returned invalid usage windows' };
+  }
   return { kind, [kind === 'codex' ? 'codex' : 'opencodeGo']: {
-    ...metadata, available: !error, fiveHour, weekly, error,
+    ...metadata, available: Boolean(!error && fiveHour && weekly), fiveHour, weekly, keyQuota, error,
     ...(typeof card?.plan === 'string' ? { planType: card.plan } : {}),
   } };
 }
@@ -557,11 +764,11 @@ function sanitizedError(error, fallback = 'Request failed') {
   else if (error?.name === 'AbortError') error = { code: 'aborted' };
   const status = Number(error?.status ?? error?.statusCode);
   if (Number.isFinite(status) && status > 0) {
-    const code = error?.code === 'invalid-auth' ? 'invalid-auth' : 'upstream-error';
+    const code = error?.code === 'invalid-auth' || error?.code === 'gateway-key-held' ? error.code : 'upstream-error';
     return { code, message: fallbackFor(code, fallback) };
   }
   const rawCode = typeof error?.code === 'string' ? error.code : '';
-  const allowed = new Set(['missing-credentials', 'invalid-auth', 'timeout', 'aborted', 'invalid-response', 'upstream-error']);
+  const allowed = new Set(['missing-credentials', 'invalid-auth', 'gateway-key-held', 'timeout', 'aborted', 'invalid-response', 'upstream-error']);
   const code = allowed.has(rawCode) ? rawCode : rawCode === 'ENOENT' || rawCode === 'ENOTFOUND' ? 'missing-credentials' : 'upstream-error';
   return { code, message: fallbackFor(code, fallback) };
 }
@@ -570,6 +777,7 @@ function fallbackFor(code, fallback) {
   switch (code) {
     case 'missing-credentials': return 'Authentication is not configured';
     case 'invalid-auth': return 'Authentication failed';
+    case 'gateway-key-held': return 'The gateway key is limited and may not read model quotas';
     case 'timeout': return 'The request timed out';
     case 'aborted': return 'The request was cancelled';
     case 'invalid-response': return 'The service returned an invalid response';
@@ -668,7 +876,7 @@ async function queryCodex(ctx, cfg, signal) {
         authorization: `Bearer ${credential.accessToken}`,
         ...(credential.accountId ? { 'chatgpt-account-id': credential.accountId } : {}),
         'content-type': 'application/json',
-        'user-agent': 'dsh-budget-view/0.5.1',
+        'user-agent': 'dsh-budget-view/0.5.2',
       },
       signal: requestSignal,
     });
@@ -771,7 +979,7 @@ async function queryFx(cfg, signal, force = false) {
       method: 'GET',
       headers: {
         accept: 'application/json',
-        'user-agent': 'dsh-budget-view/0.5.1',
+        'user-agent': 'dsh-budget-view/0.5.2',
       },
       signal: combineSignal(signal, 8_000),
     });
@@ -869,25 +1077,28 @@ async function queryNativeDeepseek(ctx, cfg, model, signal) {
 async function queryBudget(ctx, cfg, provider, model, signal, report) {
   const kind = budgetKind(provider, model);
   if (!kind) return { kind: 'none' };
+  // A hand-declared gateway route is a Magpie route even when its id does not
+  // say so: its upstream-prefixed model id does.
+  const magpieRoute = isMagpieProvider(provider) || Boolean(upstreamKind(model));
   if (cfg.budgetSource !== 'native') {
-    report ||= await readMagpie(ctx, cfg, signal, provider);
+    report ||= await readMagpie(ctx, cfg, signal, provider, model);
     const ids = kind === 'deepseek' ? ['deepseek', 'deepseek-ai'] : [kind];
-    if (cfg.budgetSource === 'magpie' || isMagpieProvider(provider)
+    if (cfg.budgetSource === 'magpie' || magpieRoute
       || report.cards?.some(card => card && ids.includes(card.provider))) {
-      const result = await queryMagpie(ctx, cfg, kind, model, signal, report);
+      const result = await queryMagpie(ctx, cfg, kind, model, signal, report, provider);
       // A remote Magpie may hide its DeepSeek balance card. The wallet still
       // exists in DSH's own credentials, so show that instead of a dash.
-      if (kind === 'deepseek' && (cfg.budgetSource === 'magpie' || isMagpieProvider(provider))
+      if (kind === 'deepseek' && (cfg.budgetSource === 'magpie' || magpieRoute)
         && result.deepseek?.error?.code === 'missing-credentials' && !result.deepseek.balance) {
         const native = await queryNativeDeepseek(ctx, cfg, model, signal);
         if (native) return native;
       }
       return result;
     }
-  } else if (isMagpieProvider(provider)) {
+  } else if (magpieRoute) {
     return queryMagpie(ctx, cfg, kind, model, signal, {
       error: { code: 'missing-credentials', message: 'Enable the Magpie budget source for this model' },
-    });
+    }, provider);
   }
   if (kind === 'codex') return queryCodex(ctx, cfg, signal);
   if (kind === 'opencode-go') return queryOpencodeGo(ctx, signal);
@@ -901,7 +1112,13 @@ async function querySummary(ctx, cfg, signal) {
     queryBudget(ctx, cfg, 'deepseek-official', 'deepseek-flash', signal, report),
     queryBudget(ctx, cfg, 'opencode-go', '', signal, report),
   ]);
-  return { kind: 'summary', codex: codex.codex, deepseek: deepseek.deepseek, opencodeGo: opencodeGo.opencodeGo };
+  return {
+    kind: 'summary',
+    keyQuota: report?.keyQuota ?? null,
+    codex: codex.codex,
+    deepseek: deepseek.deepseek,
+    opencodeGo: opencodeGo.opencodeGo,
+  };
 }
 
 export const inject = ['connection'];

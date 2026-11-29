@@ -19,11 +19,13 @@
 - DeepSeek **波峰 / 波谷** 状态
 - 按 DeepSeek 官方人民币峰谷价估算的**本次会话费用**
 
+`0.5.2` 修复**手动创建 Magpie API 提供商后额度不显示**的问题：现在识别任意名称含 `magpie` 的提供商（例如 `magpie-api`），也识别模型 ID 带 `opencode-go/`、`codex/`、`deepseek-ai/` 上游前缀的自定义路由；网关凭据既可填引用，也可直接粘贴密钥；保留默认值时自动读取所选提供商的 `apiKeyEnv`。反向代理域名（`http` / `https`）与 `?key=` 参数均可直接使用。受限网关密钥（`403 gateway_key_held`）改读 `/v1/magpie/limit` 显示密钥自身额度，不再误报认证失败。
+
 `0.5.1` 新增 **远程 Magpie 自动发现**：直接复用 DSH 中 `magpie` / `magpie-responses` / `magpie-anthropic` 提供商的 `baseURL`，非本机地址（例如局域网或 Tailscale 上的 Magpie）不再回退到 `127.0.0.1`。同时修复 Magpie 未提供 DeepSeek 余额卡片时余额显示 `—` 的问题。
 
 `0.5.0` 新增 **Magpie App** 接入：通过 Magpie 网关读取 OpenCode Go 5 小时 / 7 天额度、DeepSeek 余额与 Codex 5 小时 / 7 天额度，同时保留原生查询方式。
 
-`0.5.1` 沿用面向 DSH Desktop `0.2.1-rc.2` 的原生 Slot、Projection、主题变量和 RPC 接口。启动 Magpie 或配置原生服务凭据后即可显示额度或余额；启用 `dsh-context` 后可按请求精确计算 token 与费用。
+`0.5.2` 沿用面向 DSH Desktop `0.2.1-rc.2` 的原生 Slot、Projection、主题变量和 RPC 接口。启动 Magpie 或配置原生服务凭据后即可显示额度或余额；启用 `dsh-context` 后可按请求精确计算 token 与费用。
 
 ## 功能
 
@@ -71,8 +73,8 @@
 | 新会话页波峰 / 波谷 | 开 / 关 | 开 |
 | 输入栏左侧波峰 / 波谷 | 开 / 关 | 开 |
 | 余额与额度来源 | 自动 / 原生 / Magpie | 自动 |
-| Magpie 网关地址 | URL；留空自动发现 | DSH 中 `magpie` / `magpie-responses` / `magpie-anthropic` 的 `baseURL` → `MAGPIE_ADDR` → 本机 Magpie 端口 → `http://127.0.0.1:3425` |
-| Magpie 网关凭据引用 | 凭据键名 | `MAGPIE_GATEWAY_KEY` |
+| Magpie 网关地址 | URL；留空自动发现 | 当前提供商（含手动创建的自定义模型 API）的 `baseURL` → DSH 中 `magpie*` 提供商的 `baseURL` → `MAGPIE_ADDR` → 本机 Magpie 端口 → `http://127.0.0.1:3425` |
+| Magpie 网关凭据引用或密钥 | 凭据键名 / 环境变量名 / 直接粘贴密钥 | 当前提供商的 `apiKeyEnv` → `MAGPIE_GATEWAY_KEY` → `MAGPIE_API_KEY` |
 | Codex auth.json 路径 | 路径文本 | `~/.codex/auth.json` |
 | DeepSeek 凭据引用 | 凭据键名 | `DEEPSEEK_API_KEY` |
 | DeepSeek API 基址 | URL | `https://api.deepseek.com` |
@@ -81,10 +83,10 @@
 
 ### Magpie App
 
-支持 [yetone/magpie](https://github.com/yetone/magpie) 的公开只读用量接口 `GET /v1/magpie/quotas`，响应结构与 `magpie quota --json` 对应，见 [Magpie 源码中的接口与额度定义](https://github.com/yetone/magpie/blob/main/internal/provider/quotas.go)。无需复制 Magpie 内的厂商 API Key 或 Codex OAuth token。
+支持 [yetone/magpie](https://github.com/yetone/magpie) 的公开只读用量接口 `GET /v1/magpie/quotas`，响应结构与 `magpie quota --json` 对应，见 [Magpie 源码中的接口与额度定义](https://github.com/yetone/magpie/blob/main/internal/provider/quotas.go)。受限网关密钥改读 `GET /v1/magpie/limit`（见下文“受限网关密钥”）。无需复制 Magpie 内的厂商 API Key 或 Codex OAuth token。
 
 1. 启动 Magpie，确认其用量页能读取对应服务。
-2. 在 DSH 中配置好 Magpie 提供商，或在插件设置中选择“自动”/“Magpie”。
+2. 在 DSH 中配置好 Magpie 提供商（自带的 `magpie*` 路由，或手动填写的 `magpie-api` 等自定义模型 API），或在插件设置中选择“自动”/“Magpie”。
 3. 输入框与新会话页即可展示额度 / 余额；悬停查看 Magpie 来源、读取时间、缓存标记及重置时间。
 
 来源选择：
@@ -94,7 +96,7 @@
 - **Magpie**：额度只读取 Magpie；网关明确没有 DeepSeek 余额卡片时回退 DSH 已配置的官方余额（见下文“余额回退”）。
 - 选中 Magpie 模型时，自动模式只读取 Magpie，不会回退成无关的原生账户。
 
-支持 DSH 中的 `magpie`、`magpie-responses`、`magpie-anthropic` 三条路由，并按模型 ID 的上游前缀识别：
+支持 DSH 自带的 `magpie`、`magpie-responses`、`magpie-anthropic`，也支持手动创建的自定义模型 API 提供商：提供商 ID 含 `magpie`（如 `magpie-api`）即按 Magpie 处理；即使 ID 不含 `magpie`，模型 ID 的上游前缀也会被识别。按模型 ID 的上游前缀识别：
 
 | 模型 ID 示例 | 展示信息 |
 | --- | --- |
@@ -106,16 +108,29 @@ Go 下的 DeepSeek 模型不会显示 DeepSeek 官方账户余额或按官方单
 
 #### 网关地址
 
-插件按以下顺序解析 Magpie 网关，**不需要手工填写地址**：
+插件按以下顺序解析 Magpie 网关，**通常不需要手工填写地址**：
 
-1. 插件设置中的 **Magpie 网关地址**（显式配置优先）。
-2. DSH 当前配置中 `magpie`、`magpie-responses`、`magpie-anthropic` 提供商的 `baseURL`（支持局域网 / Tailscale 远程地址）。
-3. 环境变量 `MAGPIE_ADDR`。
-4. 本机 `$XDG_CONFIG_HOME/magpie/settings.json` 的端口，默认 `http://127.0.0.1:3425`。
+1. 插件设置中的 **Magpie 网关地址**（显式配置优先，可填反向代理域名，`http` / `https` 均可）。
+2. 当前所选提供商的 `baseURL`（含手动创建的自定义模型 API，例如 `https://magpie.example.com/v1`）。
+3. DSH 当前配置中 `magpie*` 提供商的 `baseURL`（支持局域网 / Tailscale 远程地址）。
+4. 环境变量 `MAGPIE_ADDR`。
+5. 本机 `$XDG_CONFIG_HOME/magpie/settings.json` 的端口，默认 `http://127.0.0.1:3425`。
 
-因此，当 DSH 的模型路由指向 `http://100.66.1.5:3425/v1` 这类非本机 Magpie 时，插件会直接复用该地址；即使 Magpie 没装在本机、本机也没有 3425 端口，Codex 和 OpenCode Go 额度仍能显示。
+因此，当 DSH 的模型路由指向 `http://100.66.1.5:3425/v1` 这类非本机 Magpie 时，插件会直接复用该地址；即使 Magpie 没装在本机、本机也没有 3425 端口，Codex 和 OpenCode Go 额度仍能显示。地址中的查询参数（例如 Magpie 支持的 `?key=`）会保留。
 
-远程网关若启用了局域网共享并需要认证，可通过 DSH credentials 服务或环境变量提供 `MAGPIE_GATEWAY_KEY`（只读 Key 即可）。只读 Key 可以读取 `/v1/magpie/quotas`，不能调用模型。
+远程网关若启用了局域网共享并需要认证，可填写网关 Key。**Magpie 网关凭据引用或密钥** 字段接受三种写法：
+
+- DSH 凭据键名或环境变量名（如 `MAGPIE_API_API_KEY`、`MAGPIE_GATEWAY_KEY`）；
+- 直接粘贴的网关密钥（如 `sk-magpie-...`）；
+- 保留默认值（`MAGPIE_GATEWAY_KEY`）：自动使用所选提供商的 `apiKeyEnv`（DSH 手动创建提供商时写入的引用），再回退 `MAGPIE_GATEWAY_KEY`、`MAGPIE_API_KEY`。
+
+只读 Key 可以读取 `/v1/magpie/quotas`，不能调用模型。
+
+#### 受限网关密钥
+
+Magpie 的网关密钥可以被限制到额度、部分模型或部分账号。此时按设计 `GET /v1/magpie/quotas` 会返回 `403 gateway_key_held`，不再返回各厂商卡片。插件会改读 `GET /v1/magpie/limit`，在输入栏和新会话页显示该密钥自身的剩余额度（例如 `密钥 5h 62% · 7d 80%`）与重置时间，而不是误报“认证失败”。
+
+若还想看到 Codex / OpenCode Go / DeepSeek 的模型额度，请在 Magpie 的 **Gateway keys** 中为该密钥打开 **Quotas**（`magpie gateway-key quotas <id> on`），插件会照常读取它被允许的卡片。
 
 #### 远程网关的汇总
 
@@ -129,7 +144,7 @@ Magpie 有多个同类账户 / Key 时，选择该服务**最近一次经网关�
 
 远程 Magpie 可能按用量页设置隐藏 DeepSeek 余额卡片，此时接口只返回 Codex / OpenCode Go。插件会在 Magpie 明确没有 DeepSeek 余额卡片时，回退读取 DSH 中已配置的 DeepSeek 官方凭据，并在悬停说明“Magpie 未提供 DeepSeek 余额”；不会把 Magpie 的额度或余额混入其他账户。若 Magpie 卡片本身报错，则保留错误，不切换到原生账户。
 
-Host 缓存成功响应最多 30 秒，按网关地址和凭据隔离。本机访问通常无需认证；远程访问须在 Magpie 启用共享，并通过 DSH credentials 服务或环境变量提供网关 Key 引用。凭据与原始账户详情不会返回浏览器；上游错误正文不会透传。
+Host 缓存成功响应与受限密钥额度最多 30 秒，按网关地址和凭据隔离。本机访问通常无需认证；远程访问须在 Magpie 启用共享，并通过 DSH credentials 服务、环境变量或直接粘贴提供网关 Key。通过凭据引用读取的密钥与原始账户详情不会返回浏览器；直接粘贴到插件设置字段的密钥会保存在插件设置 JSON 中（仅本机）。上游错误正文不会透传。
 
 ### OpenCode Go 凭据
 
@@ -194,37 +209,37 @@ DeepSeek 价格本身为人民币；美元显示按 `CNY 成本 ÷ USD→CNY 汇
 2. 输入 npm 包名：
 
    ```text
-   dsh-budget-view@0.5.1
+   dsh-budget-view@0.5.2
    ```
 
 3. 安装后完全退出并重新打开 DSH。
 4. 在输入框下方和新会话页查看预算信息。
 
-安装源可选择 npm 官方源或镜像源。镜像同步可能延迟，固定版本可使用 `dsh-budget-view@0.5.1`。
+安装源可选择 npm 官方源或镜像源。镜像同步可能延迟，固定版本可使用 `dsh-budget-view@0.5.2`。
 
 ### 使用 dsh 命令
 
 先启动一次 DSH Desktop 完成初始化，再完全退出，在终端运行：
 
 ```powershell
-dsh plugin --profile desktop add dsh-budget-view@0.5.1
+dsh plugin --profile desktop add dsh-budget-view@0.5.2
 ```
 
 安装后重新打开 DSH。
 
 ### 从 Release 或本地包安装
 
-从 [v0.5.1 Release](https://github.com/SuShuheng/dsh-budget-view/releases/tag/v0.5.1) 下载 [dsh-budget-view-0.5.1.tgz](https://github.com/SuShuheng/dsh-budget-view/releases/download/v0.5.1/dsh-budget-view-0.5.1.tgz)，在插件页面选择本地安装。也可以使用版本标签：
+从 [v0.5.2 Release](https://github.com/SuShuheng/dsh-budget-view/releases/tag/v0.5.2) 下载 [dsh-budget-view-0.5.2.tgz](https://github.com/SuShuheng/dsh-budget-view/releases/download/v0.5.2/dsh-budget-view-0.5.2.tgz)，在插件页面选择本地安装。也可以使用版本标签：
 
 ```text
-github:SuShuheng/dsh-budget-view#v0.5.1
+github:SuShuheng/dsh-budget-view#v0.5.2
 ```
 
 本地开发目录可直接添加；安装后同样需要重启 DSH。
 
-### 从 0.5.0 或更早版本升级
+### 从 0.5.1 或更早版本升级
 
-更新到 `dsh-budget-view@0.5.1` 后完全重启 DSH。既有设置会保留，网关地址留空时会自动复用 DSH 中 Magpie 提供商的 `baseURL`，新增的“余额与额度来源”默认为“自动”：优先读取 Magpie，对应服务缺失时回退原生。使用 Magpie 时无需再复制厂商密钥；要保持原生直连，可在插件设置中选择“原生”。原生 OpenCode Go 支持 DSH credentials 服务或 `OPENCODE_API_KEY` 环境变量。
+更新到 `dsh-budget-view@0.5.2` 后完全重启 DSH。既有设置会保留。手动创建的自定义模型 API 提供商（如 `magpie-api`）无需改名：提供商 ID 含 `magpie` 即可；网关地址留空时会自动复用当前提供商或 DSH 中 `magpie*` 提供商的 `baseURL`；凭据留空时会自动使用该提供商的 `apiKeyEnv`。如果之前把网关密钥直接粘贴在“Magpie 网关凭据引用”里，0.5.2 会把它当作密钥使用，不会再忽略。受限网关密钥会显示密钥自身额度；要在 Magpie 中开启该密钥的 **Quotas** 后才会显示各模型额度。使用 Magpie 时无需复制厂商密钥；要保持原生直连，可在插件设置中选择“原生”。原生 OpenCode Go 支持 DSH credentials 服务或 `OPENCODE_API_KEY` 环境变量。
 
 从 `0.3.1` 升级时，新会话页原来的“Codex 与 DeepSeek”（`heroMode: "both"`）显示全部三项，也可选择“跟随当前模型”或“仅 OpenCode Go”。
 
@@ -241,7 +256,7 @@ github:SuShuheng/dsh-budget-view#v0.5.1
 - OpenCode Go：`https://opencode.ai/zen/go/v1/usage`
 - DeepSeek：`https://api.deepseek.com/user/balance`
 - 汇率：`https://api.frankfurter.app/latest?from=USD&to=CNY`
-- Magpie：`http://127.0.0.1:3425/v1/magpie/quotas`，自动复用 DSH Magpie 提供商的 `baseURL`（可为远程地址）
+- Magpie：`/v1/magpie/quotas`（额度卡片）与 `/v1/magpie/limit`（受限网关密钥自身额度），自动复用当前提供商或 DSH `magpie*` 提供商的 `baseURL`（可为反向代理 / 远程地址）
 
 原生模式下，DeepSeek 与 OpenCode Go API Key 通过 DSH credentials 服务或环境变量读取，Codex 凭据通过 `codexAuth` 服务或本地 `auth.json` 读取，**不会返回给浏览器**。Magpie 模式直接读取网关的额度 / 余额报告。
 
@@ -263,9 +278,11 @@ npm test
 - OpenCode Go 的 Host RPC、Bearer 认证、剩余额度换算、新旧响应、缓存与换 Key
 - OpenCode Go 的缺失凭据、认证失败、超时、无效响应及汇总查询隔离
 - OpenCode Go 的输入栏、新会话页显示模式、胶囊 / 纯文本及中英文文案
-- Magpie 三条路由的上游识别、额度 / 余额解析、多账号选择、来源与缓存提示
+- Magpie 三条路由与手动创建提供商（`magpie-api`、任意名称 + 上游前缀）的上游识别、额度 / 余额解析、多账号选择、来源与缓存提示
 - Magpie 汇总查询、网关认证、超时、无效响应、凭据切换及原生回退隔离
-- Magpie 网关地址自动发现（DSH Config 服务与 profile patch 两种来源）、远程 `/v1` 地址与多网关汇总
+- Magpie 网关地址自动发现（当前提供商、DSH Config 服务与 profile patch 三种来源）、反向代理域名 / `?key=` 与多网关汇总
+- 网关凭据引用、提供商 `apiKeyEnv` 自动发现、直接粘贴密钥与缓存隔离
+- 受限网关密钥的 `403 gateway_key_held` → `/v1/magpie/limit` 密钥额度回退与缓存
 - Magpie 缺少 DeepSeek 余额卡片时的原生余额回退与错误隔离
 - Magpie DeepSeek 会话计价及 OpenCode Go token 的计价排除
 
@@ -275,6 +292,7 @@ npm test
 
 | 版本 | 内容 |
 | --- | --- |
+| **0.5.2** | 修复手动创建的 `magpie-api` 等 Magpie 提供商不显示额度：识别任意 `magpie*` 路由与上游前缀；网关凭据可直接粘贴或自动读取 `apiKeyEnv`；保留反向代理 URL 的查询参数；受限密钥改读 `/v1/magpie/limit` 显示密钥额度。 |
 | **0.5.1** | 自动复用 DSH 中远程 Magpie 提供商的 `baseURL`，修复非本机 Magpie 的 Codex / OpenCode Go 额度显示 `—`；合并多路由额度；Magpie 缺少 DeepSeek 余额卡片时回退官方凭据。 |
 | **0.5.0** | 支持 Magpie 的 OpenCode Go / Codex 额度与 DeepSeek 余额；新增来源选择与网关配置；原生 Go 支持凭据服务；修复换账号后的缓存隔离。 |
 | **0.4.0** | 新增 OpenCode Go 5 小时 / 7 天剩余额度；读取 `OPENCODE_API_KEY`；支持输入栏与新会话页显示。 |

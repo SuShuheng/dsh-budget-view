@@ -161,10 +161,17 @@ for (const messages of [zh, en]) {
   assert.match(HeroBudget(props).props.title, /Authentication is not configured/);
   budgetState = { data: null, error: true };
   assert.match(textOf(HeroBudget(props)), /OpenCode Go.*5h —.*7d —/);
+  publishSettings({ heroMode: 'current' });
+  budgetState = { data: { kind: 'opencode-go', opencodeGo: {
+    available: false, error: { code: 'gateway-key-held', message: 'The gateway key is limited' },
+  } }, error: false };
+  const held = BudgetPill(props);
+  assert.match(textOf(held), /OpenCode Go · 5h — · 7d —/);
+  assert.match(held.props.title, messages === zh ? /网关密钥受限/ : /gateway key is limited/);
 }
-console.log('OpenCode Go client checks passed: provider routing, dock, hero modes, styles, locales, failures');
+console.log('OpenCode Go client checks passed: provider routing, dock, hero modes, styles, locales, failures, held-key error');
 
-for (const route of ['magpie', 'magpie-responses', 'magpie-anthropic']) {
+for (const route of ['magpie', 'magpie-responses', 'magpie-anthropic', 'magpie-api', 'magpie-gateway']) {
   assert.equal(kindFor({ provider: route, model: 'opencode-go/deepseek-v4-pro' }), 'opencode-go');
   assert.equal(kindFor({ provider: route, model: 'codex/gpt-5' }), 'codex');
   assert.equal(kindFor({ provider: route, model: 'deepseek/deepseek-v4-pro' }), 'deepseek');
@@ -172,6 +179,12 @@ for (const route of ['magpie', 'magpie-responses', 'magpie-anthropic']) {
   assert.equal(kindFor({ provider: route, model: 'openrouter/deepseek/deepseek-v4-pro' }), null);
   assert.equal(kindFor({ provider: route, model: 'group/deepseek' }), null);
 }
+// A custom route need not carry the word magpie; the model id still names the
+// upstream whose allowance is spent.
+assert.equal(kindFor({ provider: 'custom-gateway', model: 'codex/gpt-5' }), 'codex');
+assert.equal(kindFor({ provider: 'custom-gateway', model: 'opencode-go/deepseek-v4-pro' }), 'opencode-go');
+assert.equal(kindFor({ provider: 'custom-gateway', model: 'deepseek-ai/deepseek-v4-pro' }), 'deepseek');
+assert.equal(kindFor({ provider: 'custom-gateway', model: 'gpt-5' }), null);
 assert.equal(normalizeSettings({ budgetSource: 'magpie', magpieBaseUrl: ' http://localhost:3425/v1 ' }).magpieBaseUrl, 'http://localhost:3425/v1');
 assert.equal(normalizeSettings({ budgetSource: 'invalid' }).budgetSource, 'auto');
 const magpieDays = { '2026-10-08': { cost: {
@@ -206,4 +219,44 @@ for (const messages of [zh, en]) {
     }
   }
 }
-console.log('Magpie client checks passed: upstream routing, quota and balance UI, source labels, pricing isolation, locales');
+// A gateway key held to a budget cannot read model quota cards; its own
+// allowance from /v1/magpie/limit takes their place.
+const heldKeyQuota = {
+  key: 'held-gateway-key',
+  quotas: false,
+  limits: [
+    { period: 'hours', hours: 5, remainingPercent: 62, resetAt: '2099-11-05T23:00:00Z' },
+    { period: 'week', remainingPercent: 80, resetAt: '2099-11-08T00:00:00Z' },
+  ],
+};
+const heldReading = (kind) => kind === 'deepseek'
+  ? { balance: null, keyQuota: heldKeyQuota, error: null, pricing: price, pricingTable: table }
+  : { available: false, fiveHour: null, weekly: null, keyQuota: heldKeyQuota, error: null, source: 'magpie' };
+const count = (node, predicate) => node && typeof node === 'object'
+  ? (predicate(node) ? 1 : 0) + (node.children?.reduce((sum, child) => sum + count(child, predicate), 0) ?? 0)
+  : 0;
+for (const messages of [zh, en]) {
+  props.t = (key, vars = {}) => (messages[key] || key).replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? '');
+  const keyWord = messages['keyQuota.label'];
+  for (const [kind, field, provider] of [['opencode-go', 'opencodeGo', 'magpie-api'], ['codex', 'codex', 'magpie-api'], ['deepseek', 'deepseek', 'magpie-api']]) {
+    props.directory = { getSnapshot: () => ({ current: { provider, model: `${kind === 'deepseek' ? 'deepseek-ai' : kind}/deepseek-v4-pro` }, status: 'ready' }) };
+    publishSettings({ heroMode: 'current', heroStyle: 'chips', showBalance: true });
+    budgetState = { data: { kind, [field]: heldReading(kind) }, error: false };
+    const pill = BudgetPill(props);
+    assert.match(textOf(pill), new RegExp(`${keyWord} 5h 62%`));
+    assert.match(pill.props.title, /held-gateway-key/);
+    assert.match(pill.props.title, /Quotas/);
+
+    publishSettings({ heroMode: 'both', heroStyle: 'chips', showBalance: true });
+    budgetState = { data: {
+      kind: 'summary', keyQuota: heldKeyQuota,
+      codex: heldReading('codex'), opencodeGo: heldReading('opencode-go'), deepseek: heldReading('deepseek'),
+    }, error: false };
+    const hero = HeroBudget(props);
+    // The chip label and its value are separate spans, so no space between.
+    assert.match(textOf(hero), new RegExp(`${keyWord}\\s*5h 62%`));
+    assert.equal(count(hero, node => node.props?.['data-hero-provider'] === 'magpie-key'), 1, 'one key chip, not one per provider');
+    assert.match(hero.props.title, /held-gateway-key/);
+  }
+}
+console.log('Magpie client checks passed: upstream routing, custom routes, quota and balance UI, held-key allowance, source labels, pricing isolation, locales');
